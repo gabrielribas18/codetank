@@ -44,6 +44,8 @@ let sock;
 let qrAtual = null;
 let whatsappConectado = false;
 let iniciandoWhatsApp = false;
+let reconexaoTimer = null;
+let ultimoErroWhatsApp = null;
 
 const logger = pino({
   level: process.env.LOG_LEVEL || "info",
@@ -917,97 +919,185 @@ async function enviarRelatorioDiario() {
 // CONEXÃO WHATSAPP
 // ==========================================
 
+// O erro 405 pode ocorrer quando o WhatsApp rejeita a versão
+// do WhatsApp Web anunciada pelo Baileys. Por isso, buscamos
+// a revisão atual diretamente da página oficial antes de abrir
+// o socket. Não usamos um número de versão fixo.
+async function obterVersaoWhatsAppWeb() {
+  const resposta = await fetch("https://web.whatsapp.com/", {
+    method: "GET",
+    redirect: "follow",
+    signal: AbortSignal.timeout(15000),
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+      "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "none",
+      "Sec-Fetch-User": "?1",
+      "Upgrade-Insecure-Requests": "1",
+    },
+  });
+
+  if (!resposta.ok) {
+    throw new Error(
+      `Não foi possível consultar a versão do WhatsApp Web: HTTP ${resposta.status}`
+    );
+  }
+
+  const html = await resposta.text();
+  const correspondencia =
+    html.match(/"client_revision"\s*:\s*(\d+)/) ||
+    html.match(/client_revision\s*[:=]\s*["']?(\d+)/);
+
+  if (!correspondencia) {
+    throw new Error(
+      "A página do WhatsApp Web não informou client_revision."
+    );
+  }
+
+  const revisao = Number(correspondencia[1]);
+
+  if (!Number.isSafeInteger(revisao) || revisao <= 0) {
+    throw new Error("A revisão recebida do WhatsApp Web é inválida.");
+  }
+
+  const versao = [2, 3000, revisao];
+  logger.info({ versao }, "Versão atual do WhatsApp Web identificada");
+  return versao;
+}
+
+function agendarReconexao(esperaMs = 5000) {
+  if (reconexaoTimer) return;
+
+  reconexaoTimer = setTimeout(() => {
+    reconexaoTimer = null;
+    iniciarWhatsApp().catch((error) => {
+      logger.error({ err: error }, "Erro durante a tentativa de reconexão");
+    });
+  }, esperaMs);
+}
+
 async function iniciarWhatsApp() {
-  if (iniciandoWhatsApp) return;
+  if (iniciandoWhatsApp || whatsappConectado) return;
 
   iniciandoWhatsApp = true;
+  ultimoErroWhatsApp = null;
 
   try {
-    fs.mkdirSync(path.dirname(AUTH_DIR), {
-      recursive: true,
-    });
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+
+    // Busca a revisão viva antes de criar o socket para evitar
+    // anunciar uma versão antiga que possa resultar em HTTP 405.
+    const versao = await obterVersaoWhatsAppWeb();
 
     const { state, saveCreds } =
       await useMultiFileAuthState(AUTH_DIR);
 
     sock = makeWASocket({
+      version: versao,
       auth: state,
       logger,
       printQRInTerminal: false,
       browser: ["CodeTank", "Chrome", "1.0.0"],
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 25000,
     });
 
     sock.ev.on("creds.update", saveCreds);
 
     sock.ev.on("connection.update", async (update) => {
-      const {
-        connection,
-        lastDisconnect,
-        qr,
-      } = update;
+      const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        qrAtual = await qrcode.toDataURL(qr);
+        try {
+          qrAtual = await qrcode.toDataURL(qr);
+          logger.info("QR Code gerado. Acesse /qr para visualizar.");
+        } catch (error) {
+          ultimoErroWhatsApp = error.message;
+          logger.error({ err: error }, "Não foi possível converter o QR Code");
+        }
+      }
 
-        logger.info(
-          "QR Code gerado. Acesse /qr para visualizar."
-        );
+      if (connection === "connecting") {
+        logger.info("CodeTank está iniciando a conexão com o WhatsApp...");
       }
 
       if (connection === "open") {
         whatsappConectado = true;
+        iniciandoWhatsApp = false;
         qrAtual = null;
+        ultimoErroWhatsApp = null;
 
-        logger.info("WhatsApp conectado!");
+        if (reconexaoTimer) {
+          clearTimeout(reconexaoTimer);
+          reconexaoTimer = null;
+        }
+
+        logger.info("WhatsApp conectado ao CodeTank!");
       }
 
       if (connection === "close") {
         whatsappConectado = false;
+        iniciandoWhatsApp = false;
+        qrAtual = null;
 
-        const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
+        const erro = lastDisconnect?.error;
+        const statusCode = erro?.output?.statusCode;
+        const mensagemErro = erro?.message || "Sem mensagem de erro";
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
 
-        const deveReconectar =
-          statusCode !== DisconnectReason.loggedOut;
+        ultimoErroWhatsApp = `${statusCode ?? "sem status"}: ${mensagemErro}`;
 
         logger.warn(
-          { statusCode, deveReconectar },
+          {
+            statusCode,
+            mensagemErro,
+            loggedOut,
+            deveReconectar: !loggedOut,
+          },
           "Conexão WhatsApp encerrada"
         );
 
-        if (deveReconectar) {
-          iniciandoWhatsApp = false;
-
-          setTimeout(() => iniciarWhatsApp(), 3000);
-        } else {
+        if (loggedOut) {
           logger.error(
-            "WhatsApp desconectado. Remova a sessão antiga e gere novo QR."
+            "WhatsApp encerrou a sessão (loggedOut). Não apague a pasta auth automaticamente; será necessário revisar a sessão e gerar um novo QR."
           );
+        } else {
+          agendarReconexao(5000);
         }
       }
     });
 
-    sock.ev.on(
-      "messages.upsert",
-      async ({ messages, type }) => {
-        if (type !== "notify") return;
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+      if (type !== "notify") return;
 
-        for (const msg of messages) {
+      for (const msg of messages) {
+        try {
           await processarMensagem(msg);
+        } catch (error) {
+          logger.error({ err: error }, "Falha ao processar mensagem recebida");
         }
       }
-    );
+    });
   } catch (error) {
+    iniciandoWhatsApp = false;
+    ultimoErroWhatsApp = error?.message || String(error);
+
     logger.error(
       { err: error },
-      "Falha ao iniciar WhatsApp"
+      "Falha ao iniciar WhatsApp; uma nova tentativa será agendada"
     );
 
-    iniciandoWhatsApp = false;
-
-    setTimeout(() => iniciarWhatsApp(), 5000);
+    agendarReconexao(10000);
   }
 }
 
@@ -1022,9 +1112,9 @@ app.get("/health", async (_req, res) => {
     res.json({
       status: "ok",
       database: "connected",
-      whatsapp: whatsappConectado
-        ? "connected"
-        : "disconnected",
+      whatsapp: whatsappConectado ? "connected" : "disconnected",
+      qrDisponivel: Boolean(qrAtual),
+      erroWhatsApp: ultimoErroWhatsApp,
     });
   } catch {
     res.status(503).json({
@@ -1042,10 +1132,22 @@ app.get("/qr", async (_req, res) => {
   }
 
   if (!qrAtual) {
-    return res.status(503).send(
-      "<h2>QR ainda não foi gerado.</h2>" +
-      "<p>Aguarde alguns segundos e atualize a página. Consulte os logs do Render.</p>"
-    );
+    return res.status(503).send(`
+      <!doctype html>
+      <html lang="pt-br">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta http-equiv="refresh" content="5">
+          <title>CodeTank - aguardando QR</title>
+        </head>
+        <body style="font-family:Arial;text-align:center;padding:24px">
+          <h2>Aguardando o QR Code do WhatsApp</h2>
+          <p>Esta página será atualizada automaticamente a cada 5 segundos.</p>
+          <p>Se continuar assim, consulte /health e os logs do Render.</p>
+        </body>
+      </html>
+    `);
   }
 
   res.send(`
